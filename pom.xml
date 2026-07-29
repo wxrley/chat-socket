@@ -1,0 +1,318 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>com.wxrley</groupId>
+    <artifactId>chat-socket</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <properties>
+        <maven.compiler.release>25</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- Versão compartilhada por javafx-controls e javafx-fxml, que sobem juntos. -->
+        <javafx.version>25.0.4</javafx.version>
+        <!-- Os testes marcados com @Tag("stress"), de soak e concorrência, ficam fora do
+             `mvn test` padrão, para o CI seguir rápido e determinístico. O profile stress
+             zera esta property e passa a selecionar apenas essa tag. -->
+        <stress.excludedGroups>stress</stress.excludedGroups>
+        <!-- Valor default da property argLine, consumida pelo maven-surefire-plugin.
+             Numa build completa o goal jacoco:prepare-agent sobrescreve esta property com
+             o seu -javaagent. Sob jacoco.skip=true o próprio JaCoCo a esvazia.
+             O default cobre o caso restante, `mvn surefire:test` executado fora do ciclo,
+             em que o prepare-agent não roda e ninguém define a property. Sem o default o
+             surefire repassa o texto literal ao JVM dos testes, que aborta com
+             "could not open {argLine}" antes do primeiro teste. -->
+        <argLine></argLine>
+    </properties>
+    <dependencies>
+        <dependency>
+            <groupId>org.openjfx</groupId>
+            <artifactId>javafx-controls</artifactId>
+            <version>${javafx.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.openjfx</groupId>
+            <artifactId>javafx-fxml</artifactId>
+            <version>${javafx.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>6.1.0</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testfx</groupId>
+            <artifactId>testfx-junit5</artifactId>
+            <version>4.0.18</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <!-- Fixa o nome do artefato em chat-socket.jar. O release.yaml depende desse nome
+             em dois pontos, na cópia para target/app-input e no main-jar do jpackage. Com
+             o nome default o jar sairia como chat-socket-1.0-SNAPSHOT.jar e o release
+             quebraria. -->
+        <finalName>chat-socket</finalName>
+        <!-- Parte comum do javafx-maven-plugin, que os profiles client e server
+             compartilham: versão e opções da JVM. Cada profile declara só o mainClass.
+             A opção abaixo concede acesso nativo ao javafx.graphics, que carrega as
+             bibliotecas nativas do toolkit ao abrir a primeira janela. O JEP 472 passou a
+             exigir essa concessão no JDK 24. Sem ela a JVM emite um aviso a cada
+             `mvn javafx:run`.
+             O valor nomeia quem recebe a concessão e depende de como o JavaFX foi
+             carregado. Este plugin o entrega no module path, onde ele conserva o nome
+             javafx.graphics. No JVM dos testes e nas configurações de execução da IDE ele
+             chega pelo classpath, perde o nome, e o valor correspondente é ALL-UNNAMED.
+             A app-image do release recebe a mesma concessão pelo java-options do jpackage,
+             declarado no release.yaml. Estar embutido no runtime do jlink não a concede. -->
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.openjfx</groupId>
+                    <artifactId>javafx-maven-plugin</artifactId>
+                    <version>0.0.8</version>
+                    <configuration>
+                        <options>
+                            <option>--enable-native-access=javafx.graphics</option>
+                        </options>
+                    </configuration>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.15.0</version>
+            </plugin>
+            <!-- Interrompe a build na fase validate quando o JDK é anterior ao 25, com uma
+                 mensagem que diz o que fazer. O projeto exige o 25 por causa das virtual
+                 threads e do maven.compiler.release. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <version>3.6.3</version>
+                <executions>
+                    <execution>
+                        <id>enforce-jdk-25</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireJavaVersion>
+                                    <version>[25,)</version>
+                                    <message>This project requires JDK 25 or newer (virtual threads + maven.compiler.release=25).</message>
+                                </requireJavaVersion>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.5.6</version>
+                <configuration>
+                    <!-- Exclui os testes @Tag("stress") do `mvn test`. O valor vem da property
+                         stress.excludedGroups, que o profile stress zera. -->
+                    <excludedGroups>${stress.excludedGroups}</excludedGroups>
+                    <!-- Os testes de UI abrem janelas reais e precisam de um display, seja a
+                         sessão gráfica da máquina, seja o `xvfb-run -a mvn ...` que o CI usa.
+                         prism.order=sw força o pipeline de software, o único disponível sobre
+                         um display virtual sem GPU. testfx.robot=glass usa o Robot do próprio
+                         JavaFX e dispensa o AWT, e java.awt.headless=true garante que nada o
+                         acorde. Entram por systemPropertyVariables, e não pelo argLine, que
+                         pertence ao agente do JaCoCo e à concessão declarada abaixo. -->
+                    <systemPropertyVariables>
+                        <testfx.robot>glass</testfx.robot>
+                        <prism.order>sw</prism.order>
+                        <java.awt.headless>true</java.awt.headless>
+                    </systemPropertyVariables>
+                    <!-- A linha reúne dois ajustes independentes.
+                         O @{argLine} preserva o agente do JaCoCo. O goal prepare-agent publica
+                         o seu -javaagent na property argLine, e a forma @{...} é a única que o
+                         surefire resolve tarde, no momento de abrir o JVM dos testes. A forma
+                         ${...} é resolvida na leitura do POM, quando a property ainda está
+                         vazia. Um valor fixo aqui descartaria o agente, e a cobertura cairia a
+                         zero sem nenhum erro visível. O default da property está declarado
+                         entre as properties do projeto.
+                         A opção enable-native-access concede o acesso nativo que o JEP 472
+                         exige. O valor é ALL-UNNAMED porque o JVM dos testes recebe o JavaFX
+                         pelo classpath. Hoje a falta da concessão apenas gera aviso. No modo
+                         deny, que se tornará o default do JDK, cada suíte TestFX passa a
+                         falhar com IllegalCallerException. -->
+                    <argLine>@{argLine} --enable-native-access=ALL-UNNAMED</argLine>
+                </configuration>
+            </plugin>
+            <!-- Cobertura de testes. O goal report roda na fase test e grava sempre o
+                 relatório em target/site/jacoco. O goal check é o gate da fase verify e mede
+                 apenas o núcleo: os excludes abaixo tiram os launchers e a camada JavaFX que
+                 os testes não exercitam. MessageCell e ChatController têm teste via TestFX e
+                 por isso ficam dentro do gate. O bundle medido está perto de 90% de linha e
+                 84% de branch, contra os mínimos de 80% e 70%. -->
+            <plugin>
+                <groupId>org.jacoco</groupId>
+                <artifactId>jacoco-maven-plugin</artifactId>
+                <version>0.8.15</version>
+                <executions>
+                    <execution>
+                        <id>prepare-agent</id>
+                        <goals>
+                            <goal>prepare-agent</goal>
+                        </goals>
+                    </execution>
+                    <execution>
+                        <id>report</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>report</goal>
+                        </goals>
+                    </execution>
+                    <execution>
+                        <id>check-core-coverage</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>check</goal>
+                        </goals>
+                        <configuration>
+                            <excludes>
+                                <exclude>**/ClientFXMain.class</exclude>
+                                <exclude>**/ServerFXMain.class</exclude>
+                                <exclude>**/ClientLauncher.class</exclude>
+                                <exclude>**/ServerLauncher.class</exclude>
+                                <exclude>**/LoginController.class</exclude>
+                                <exclude>**/ServerController.class</exclude>
+                                <exclude>**/AlertUtils.class</exclude>
+                            </excludes>
+                            <rules>
+                                <rule>
+                                    <element>BUNDLE</element>
+                                    <limits>
+                                        <limit>
+                                            <counter>LINE</counter>
+                                            <value>COVEREDRATIO</value>
+                                            <minimum>0.80</minimum>
+                                        </limit>
+                                        <limit>
+                                            <counter>BRANCH</counter>
+                                            <value>COVEREDRATIO</value>
+                                            <minimum>0.70</minimum>
+                                        </limit>
+                                    </limits>
+                                </rule>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- Grava o ClientLauncher como classe principal no manifesto do jar. O jar não
+                 roda sozinho por `java -jar`, porque o JavaFX não está dentro dele e vem de
+                 target/lib. Quem empacota é o jpackage, que recebe a classe principal de
+                 cada app, e por isso a app-image do servidor aponta para o ServerLauncher.
+                 O addDefaultImplementationEntries grava Implementation-Title e
+                 Implementation-Version no manifesto. Nada no projeto as lê em tempo de
+                 execução; elas identificam o artefato, e num release trazem a versão
+                 aplicada pelo versions:set do release.yaml, viajando junto com o jar para
+                 dentro da app-image. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.5.0</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <mainClass>com.wxrley.client.ClientLauncher</mainClass>
+                            <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
+                        </manifest>
+                    </archive>
+                </configuration>
+            </plugin>
+            <!-- Copia as dependências de runtime para target/lib na fase package, entre elas
+                 os jars JavaFX com o classifier do host, que são os que contêm o module-info.
+                 O jlink do release.yaml consome esse diretório pelo module-path. Sem a cópia
+                 target/lib não existe e o jlink falha. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.11.0</version>
+                <executions>
+                    <execution>
+                        <id>copy-runtime-deps</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>copy-dependencies</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/lib</outputDirectory>
+                            <includeScope>runtime</includeScope>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <!-- client e server são dois apps no mesmo módulo. Cada profile declara apenas o
+             mainClass do javafx-maven-plugin, enquanto a versão e as opções da JVM vêm do
+             pluginManagement. O client é activeByDefault, então `mvn javafx:run` sobe o
+             cliente e `mvn javafx:run -P server` sobe o servidor. -->
+        <profile>
+            <id>client</id>
+            <activation>
+                <activeByDefault>true</activeByDefault>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.openjfx</groupId>
+                        <artifactId>javafx-maven-plugin</artifactId>
+                        <configuration>
+                            <mainClass>com.wxrley.client.ClientLauncher</mainClass>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <profile>
+            <id>server</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.openjfx</groupId>
+                        <artifactId>javafx-maven-plugin</artifactId>
+                        <configuration>
+                            <mainClass>com.wxrley.server.ServerLauncher</mainClass>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- Executa apenas os testes @Tag("stress"), de soak e concorrência, sob demanda com
+             `mvn -Pstress test`. Zera o excludedGroups e seleciona a tag. A escala vem de
+             propriedades do sistema, como em
+             `mvn -Pstress test -Dstress.cycles=5000 -Dstress.batch=30`, cujos defaults são
+             200 e 20 em ConcurrencyStressTest. -->
+        <profile>
+            <id>stress</id>
+            <properties>
+                <stress.excludedGroups></stress.excludedGroups>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <groups>stress</groups>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+
+</project>
