@@ -1,0 +1,167 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'App version (semver, without v prefix; first number must be > 0 for macOS — e.g., 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Constrói o app-image (client + server) NATIVO de cada SO. jpackage não
+  # cross-compila — daí a matrix: cada runner gera o pacote da sua plataforma.
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux
+          - os: macos-latest
+            label: macos
+          - os: windows-latest
+            label: windows
+    defaults:
+      run:
+        shell: bash   # comandos jlink/jpackage multilinha iguais nos 3 SOs (Windows tem bash)
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: maven
+
+      # Gate de teste ANTES de empacotar: não publicar binário de um ref com a
+      # suíte vermelha. Roda SÓ no Linux (runner 1×, o mais barato) — o código é
+      # agnóstico de plataforma e o tests.yaml já valida a cada push/PR; mac/win
+      # apenas empacotam. Se algum dia surgir teste específico de plataforma,
+      # é só remover o `if` para rodar nos 3 SOs.
+      # O xvfb-run é o mesmo caso do tests.yaml: as suítes TestFX precisam de display.
+      - name: Run tests (gate — Linux only)
+        if: matrix.label == 'linux'
+        run: xvfb-run -a mvn -B test
+
+      # versions-maven-plugin PINADO p/ release reproduzível. Reescrita efêmera
+      # do POM (sem backup, não commitada) — só p/ o --app-version do jpackage.
+      - name: Set release version
+        run: mvn -B org.codehaus.mojo:versions-maven-plugin:2.18.0:set -DnewVersion=${{ inputs.version }} -DgenerateBackupPoms=false
+
+      # -DskipTests aqui é seguro: a suíte já passou acima. Produz target/chat-socket.jar
+      # + target/lib (deps de runtime, incl. os JavaFX com o classifier NATIVO deste SO).
+      - name: Build with Maven
+        run: mvn -B package -DskipTests
+
+      - name: Create custom runtime (jlink)
+        run: |
+          jlink \
+            --module-path target/lib \
+            --add-modules java.base,java.desktop,javafx.controls,javafx.fxml \
+            --output target/runtime \
+            --strip-debug --no-header-files --no-man-pages --compress=zip-6
+
+      - name: Stage app jar
+        run: |
+          mkdir -p target/app-input
+          cp target/chat-socket.jar target/app-input/
+
+      # O --java-options grava a concessão de acesso nativo no .cfg da app-image. Ela é
+      # exigida pelo JEP 472 e vale para o javafx.graphics, que carrega as bibliotecas
+      # nativas do toolkit. Estar embutido no runtime do jlink não a concede: o aviso sai
+      # citando jrt:/javafx.graphics. Sem a opção a app avisa a cada abertura por terminal,
+      # e deixa de subir quando o modo deny virar o default do JDK. Vale para os dois
+      # app-images, cliente e servidor.
+      - name: Build client app-image (jpackage)
+        run: |
+          jpackage \
+            --type app-image \
+            --name chat-socket-client \
+            --app-version ${{ inputs.version }} \
+            --input target/app-input \
+            --main-jar chat-socket.jar \
+            --main-class com.wxrley.client.ClientLauncher \
+            --java-options --enable-native-access=javafx.graphics \
+            --runtime-image target/runtime \
+            --dest dist
+
+      - name: Build server app-image (jpackage)
+        run: |
+          jpackage \
+            --type app-image \
+            --name chat-socket-server \
+            --app-version ${{ inputs.version }} \
+            --input target/app-input \
+            --main-jar chat-socket.jar \
+            --main-class com.wxrley.server.ServerLauncher \
+            --java-options --enable-native-access=javafx.graphics \
+            --runtime-image target/runtime \
+            --dest dist
+
+      # Linux/macOS → .tar.gz (tar garantido nos runners). No macOS o app-image é
+      # um bundle chat-socket-*.app (sufixo); no Linux é uma pasta chat-socket-*.
+      - name: Package app-images (Linux/macOS)
+        if: runner.os != 'Windows'
+        working-directory: dist
+        run: |
+          suffix=""
+          [ "$RUNNER_OS" = "macOS" ] && suffix=".app"
+          tar -czf "chat-socket-client-${{ matrix.label }}.tar.gz" "chat-socket-client${suffix}"
+          tar -czf "chat-socket-server-${{ matrix.label }}.tar.gz" "chat-socket-server${suffix}"
+
+      # Windows → .zip via Compress-Archive (nativo do PowerShell, garantido no runner).
+      - name: Package app-images (Windows)
+        if: runner.os == 'Windows'
+        working-directory: dist
+        shell: pwsh
+        run: |
+          Compress-Archive -Path chat-socket-client -DestinationPath chat-socket-client-windows.zip
+          Compress-Archive -Path chat-socket-server -DestinationPath chat-socket-server-windows.zip
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: chat-socket-${{ matrix.label }}
+          path: dist/chat-socket-*-${{ matrix.label }}.*
+          retention-days: 7
+
+  # Publica UM GitHub Release permanente (aba Releases, com tag) anexando os 6
+  # pacotes (client+server × Linux/Mac/Win). Usa a CLI oficial `gh` — sem Action
+  # de terceiro. Só roda se os 3 builds passaram (needs: build).
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write   # criar a release + a tag
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts   # cada artefato cai em artifacts/<nome>/<arquivos>
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ inputs.version }}" artifacts/*/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "v${{ inputs.version }}" \
+            --notes "Self-contained client and server app-images for Linux, macOS and Windows, each bundling a Java 25 runtime — no JDK required. Extract the archive and run chat-socket-client or chat-socket-server."

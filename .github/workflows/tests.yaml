@@ -1,0 +1,60 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: maven
+
+      # As suítes TestFX abrem janelas de verdade e o runner não tem display: o
+      # xvfb-run sobe um servidor X virtual, exporta o DISPLAY para o mvn e o derruba
+      # no fim. Sem ele os testes de UI falham na inicialização do toolkit, e o gate
+      # de cobertura cai junto — MessageCell e ChatController estão dentro dele.
+      # O -a pega um número de display livre em vez de assumir o :99 fixo.
+      - name: Run tests
+        run: xvfb-run -a mvn -B test
+
+      # Gate de cobertura como passo SEPARADO (sinal de CI distinto dos testes) e SEM
+      # empacotar: invoca a execução check-core-coverage diretamente, lendo o
+      # target/jacoco.exec produzido pelo passo de testes acima. Falha o build se o
+      # núcleo cair abaixo de LINE>=0.80 / BRANCH>=0.70 (FX/launchers excluídos no pom).
+      - name: Coverage gate (core, JaCoCo)
+        run: mvn -B jacoco:check@check-core-coverage
+
+      - name: Upload coverage report (JaCoCo)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jacoco-coverage
+          path: target/site/jacoco/
+
+      - name: Upload surefire reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
